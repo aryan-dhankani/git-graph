@@ -19,6 +19,16 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import path from "node:path";
+import { lockfileCurrent, defaultWtRoot } from "./gg-claim.mjs";
+
+/*
+ * Commands for agents, not the server: `gg claim <branch | PR | dev | uat | main>`, `gg release`,
+ * `gg trees`. They reuse an idle worktree instead of adding one; see gg-claim.mjs.
+ */
+if (["claim", "release", "trees"].includes(process.argv[2])) {
+  const { cli } = await import("./gg-claim.mjs");
+  process.exit(await cli(process.argv[2], process.argv.slice(3)));
+}
 
 /*
  * Live reload. `gg` starts a small supervisor that watches this file and keeps the real server
@@ -702,6 +712,13 @@ function startInstall(repo) {
   if (!info.pkg) throw new Error("no package.json in " + repo.name);
 
   const copied = seedEnv(repo.path);
+  if (info.pm === "pnpm" && lockfileCurrent(repo.path)) {
+    const entry = { proc: null, command: "pnpm install", status: "done", code: 0, copied, log: ["skipped: node_modules already matches pnpm-lock.yaml"] };
+    installs.set(key, entry);
+    const state = installState(repo.path);
+    state.copied = copied;
+    return state;
+  }
   const command = info.pm + " install";
   const proc = spawn(command, { shell: true, cwd: repo.path, windowsHide: true });
   const entry = { proc, command, status: "running", code: null, log: [], copied };
@@ -1690,9 +1707,9 @@ const WT_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 
 function worktreeRoot(mainPath) {
   if (WT_ROOT) return path.resolve(WT_ROOT);
-  // C:\wt-<name> on Windows: a long checkout path pushes deep node_modules past MAX_PATH
-  const abs = path.resolve(mainPath);
-  return process.platform === "win32" ? path.parse(abs).root : path.dirname(abs);
+  // C:\wt\<name> on Windows: short enough for deep node_modules (MAX_PATH), and one Defender
+  // folder exclusion covers every tree. "wtRoot" in ~/.claude/git-graph.json overrides it.
+  return defaultWtRoot(mainPath);
 }
 
 async function mainWorktreeOf(repo) {
@@ -1741,8 +1758,9 @@ async function createWorktree(repo, name, install) {
   if (!WT_SLUG.test(name || "")) throw new Error("use lowercase letters, digits, dots, dashes or underscores (48 at most)");
   const main = await mainWorktreeOf(repo);
   const branch = "feature/" + name;
-  const dest = path.join(worktreeRoot(main), "wt-" + name);
+  const dest = path.join(worktreeRoot(main), name);
   if (fs.existsSync(dest)) throw new Error(dest + " already exists");
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
   if (await refExists(main, "refs/heads/" + branch)) throw new Error(branch + " already exists — switch to it from the branch list");
 
   try {
@@ -1859,8 +1877,9 @@ async function openPrWorktree(repo, number, install) {
     return { action: "exists", id: known && known.id, name: path.basename(holder.path), path: holder.path, branch: local, pr };
   }
 
-  const dest = path.join(worktreeRoot(main), "wt-pr-" + n);
+  const dest = path.join(worktreeRoot(main), "pr-" + n);
   if (fs.existsSync(dest)) throw new Error(dest + " already exists");
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
   try {
     if (pr.isCrossRepository) {
       await git(["fetch", "--quiet", "origin", "pull/" + n + "/head:" + local], main);
@@ -1942,6 +1961,12 @@ function runSetup(repo, main, setup) {
       entry.status = "done";
       entry.code = 0;
       say("setup finished");
+      return;
+    }
+    // a pnpm install against the lockfile node_modules already came from is ~13 minutes of nothing here
+    if (/^\s*pnpm\s+(i|install)\b/.test(setup.run[i]) && lockfileCurrent(repo.path)) {
+      say("skipped `" + setup.run[i] + "`: node_modules already matches pnpm-lock.yaml");
+      step(i + 1);
       return;
     }
     say("$ " + setup.run[i]);

@@ -99,10 +99,11 @@ Modelled on [Worktrunk](https://github.com/max-sixty/worktrunk) (MIT / Apache-2.
 a flow where new work is a `feature/<name>` branch cut from `origin/main` and lands by pull request.
 
 - **Create** — `feature/<name>` from a fresh `origin/main`, with no upstream (its first push
-  publishes its own name), in `C:\wt-<name>` on Windows or a sibling folder elsewhere
-  (`--wt-root` moves it). The graph switches to the new tree.
+  publishes its own name), in `C:\wt\<name>` on Windows or `<repo parent>/wt/<name>` elsewhere
+  (`--wt-root` or `"wtRoot"` in `~/.claude/git-graph.json` moves it). One folder for every tree
+  means one antivirus exclusion covers them all. The graph switches to the new tree.
 - **Open PR** — `gh pr view N`: if a worktree already holds the PR's branch, go there; otherwise
-  check it out in `wt-pr-N`. A PR from a fork is fetched as `pull/N/head` into a local `pr-N`.
+  check it out in `pr-N` under the same folder. A PR from a fork is fetched as `pull/N/head` into a local `pr-N`.
 - **Remove** — two clicks. Never `--force`, so git refuses uncommitted or untracked work. It also
   refuses the main checkout, the folder gg was started in, a running install, and a
   `node_modules` that is a junction or symlink (removing would delete through it). The tree's dev
@@ -118,6 +119,9 @@ a flow where new work is a `feature/<name>` branch cut from `origin/main` and la
   `copy` paths are relative and may not climb out with `..`; files that already exist are left
   alone. `run` steps go one after another in the new tree and stop at the first failure, with the
   log on the row. Only your own config file is read — a repo cannot ship commands that gg runs.
+  A `pnpm install` step (and the Install button) is skipped when `node_modules/.pnpm/lock.yaml`
+  — the copy pnpm writes on every install — is byte-identical to the checked-out
+  `pnpm-lock.yaml`, so a tree that already has its packages doesn't pay for a no-op install.
 - **Status on every row**, loaded after the list so the panel opens at once, and re-read every
   60s while it is open (**Recheck PRs** forces it):
   - the PR for the branch — number, draft, CI ✓ ✗ …, approved / changes asked, conflicts, or
@@ -135,6 +139,32 @@ a flow where new work is a `feature/<name>` branch cut from `origin/main` and la
   minutes. **Clean up merged (N)** does every eligible tree at once and lists what it kept and
   why. Remote branches are never touched, and there is no merge button: merging stays a reviewed
   pull request.
+
+## Claiming a worktree from the command line
+
+For coding agents (and people) who need a branch checked out somewhere: reuse an idle worktree
+instead of adding one. Each new tree is a full dependency install, which can take many minutes.
+
+```bash
+gg claim <branch | PR number | dev | uat | main>   # prints the path to work in
+gg release [path]                                   # give it back (claims also expire after 8h)
+gg trees                                            # every tree, idle or busy and why
+```
+
+`--repo <path>`, `--no-install`, `--json` (one result line on stdout) and `--by <label>` apply.
+
+- **Already checked out somewhere?** That tree is returned as it is.
+- **Otherwise an idle tree is switched**: detached trees first, then trees whose branch is merged
+  into `origin/dev` or `origin/main`, then the longest-untouched. Idle means a clean
+  `git status`, no node process running in it, no Claude session there in the last hour, and no
+  live claim. The main checkout and an app's own `.claude/worktrees/*` are never handed out.
+  `dev` / `uat` / `main` detach at `origin/<name>`; a branch that exists nowhere is cut from
+  `origin/main` with no upstream. Git's own refusal to switch is passed on; nothing is forced.
+- **Only when nothing is idle** a tree is added in the worktree folder above.
+- Install runs only if the lockfile changed (the check above); `.env`, `.env.local` and your
+  `setup.<repo>.copy` files are copied in when missing.
+
+Run it as `node git-graph.mjs claim …` or `node gg-claim.mjs claim …`.
 
 ## Working tree
 
@@ -273,5 +303,6 @@ chrome stays quiet.
 
 | File | Purpose |
 |------|---------|
-| `git-graph.mjs` | The server, the proxy and the page — the only file you need to copy |
+| `git-graph.mjs` | The server, the proxy and the page |
+| `gg-claim.mjs` | `gg claim` / `release` / `trees`, and the worktree-folder and lockfile checks the server uses; keep it next to `git-graph.mjs` |
 | `~/.claude/git-graph-repos.json` | Optional saved repo paths for the picker (auto-created) |
