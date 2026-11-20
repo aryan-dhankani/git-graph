@@ -3,7 +3,8 @@
  *
  *   gg claim <branch | PR number | dev | uat | main>   reuse an idle worktree, switch it, install if needed
  *   gg release [path]                                   drop this tree's claim (default: the current folder)
- *   gg trees                                            list worktrees and whether each is idle
+ *   gg trees                                            list worktrees, whether each is idle, and its backend
+ *   gg iterate <commit sha>                             find the PR that brought a commit in, claim its branch
  *
  * Flags: --repo <path> (default: current folder), --no-install, --json, --by <label>.
  *
@@ -63,6 +64,100 @@ export function lockfileCurrent(at) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Which backend a tree's dev server talks to, read the way Vite's dev mode reads it: .env, .env.local,
+ * .env.development, .env.development.local, later files winning. The variable is "backendVar" in
+ * ~/.claude/git-graph.json (default VITE_API_URL). Labels come from the host name only.
+ */
+export function backendOf(at) {
+  const name = readConfig().backendVar || "VITE_API_URL";
+  let value = null;
+  let from = null;
+  for (const f of [".env", ".env.local", ".env.development", ".env.development.local"]) {
+    let text;
+    try {
+      text = fs.readFileSync(path.join(at, f), "utf8");
+    } catch {
+      continue;
+    }
+    for (const raw of text.split(/\r?\n/)) {
+      const m = /^\s*(?:export\s+)?([\w.]+)\s*=\s*(.*)$/.exec(raw);
+      if (!m || m[1] !== name) continue;
+      let v = m[2].trim();
+      const q = /^(["'`])(.*)\1/.exec(v);
+      v = q ? q[2] : v.replace(/\s+#.*$/, "");
+      value = v;
+      from = f;
+    }
+  }
+  if (!value) return null;
+  let host = value;
+  try {
+    host = new URL(value).hostname;
+  } catch {
+    // not a URL; label it by what it says
+  }
+  const h = host.toLowerCase();
+  const has = (w) => new RegExp("(^|[-.])" + w + "([-.\\d]|$)").test(h);
+  let label = host;
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h.endsWith(".localhost")) label = "local";
+  else if (/ngrok|trycloudflare|loca\.lt/.test(h)) label = "tunnel";
+  else if (has("prod") || has("production")) label = "prod";
+  else if (has("uat")) label = "uat";
+  else if (has("dev") || has("staging") || has("stage")) label = "dev";
+  return { label, url: value, from, variable: name };
+}
+
+/**
+ * The PR that owns a commit: for a "Merge pull request #N" commit that PR, otherwise the PRs GitHub
+ * associates with it, skipping release PRs whose head is dev/uat/main, open ones first, then the
+ * most recently merged. Returns null when the commit went in without a PR.
+ */
+export async function owningChange(mainPath, sha) {
+  if (!/^[0-9a-f]{7,40}$/i.test(String(sha || ""))) throw new Error("give a commit sha (7–40 hex characters)");
+  let full;
+  try {
+    full = (await git(["rev-parse", "--verify", sha + "^{commit}"], mainPath)).trim();
+  } catch {
+    await git(["fetch", "--quiet", "origin"], mainPath).catch(() => {});
+    try {
+      full = (await git(["rev-parse", "--verify", sha + "^{commit}"], mainPath)).trim();
+    } catch {
+      throw new Error("no commit " + sha + " in this repo");
+    }
+  }
+  const subject = (await git(["log", "-1", "--format=%s", full], mainPath)).trim();
+  const gh = async (args) => JSON.parse((await run("gh", args, { cwd: mainPath, timeout: 30000, windowsHide: true })).stdout);
+  const merged = /^Merge pull request #(\d+)/.exec(subject);
+  let candidates = [];
+  try {
+    if (merged) {
+      const p = await gh(["pr", "view", merged[1], "--json", "number,headRefName,baseRefName,state,title,mergedAt,isCrossRepository"]);
+      candidates = [p];
+    } else {
+      const slug = (await gh(["repo", "view", "--json", "nameWithOwner"])).nameWithOwner;
+      const list = await gh(["api", "repos/" + slug + "/commits/" + full + "/pulls"]);
+      candidates = list.map((p) => ({
+        number: p.number,
+        headRefName: p.head && p.head.ref,
+        baseRefName: p.base && p.base.ref,
+        state: p.merged_at ? "MERGED" : String(p.state || "").toUpperCase(),
+        title: p.title,
+        mergedAt: p.merged_at,
+        isCrossRepository: !!(p.head && p.base && p.head.repo && p.base.repo && p.head.repo.full_name !== p.base.repo.full_name),
+      }));
+    }
+  } catch (e) {
+    throw new Error("could not ask GitHub which PR owns " + full.slice(0, 9) + ": " + String(e.stderr || e.message || e).trim().split("\n")[0]);
+  }
+  const release = new Set(["dev", "uat", "main", "master"]);
+  const pick = candidates
+    .filter((p) => p.headRefName && !release.has(p.headRefName))
+    .sort((a, b) => (b.state === "OPEN") - (a.state === "OPEN") || String(b.mergedAt || "").localeCompare(String(a.mergedAt || "")))[0];
+  if (!pick) return { sha: full, subject, pr: null };
+  return { sha: full, subject, pr: pick };
 }
 
 async function git(args, cwd) {
@@ -257,6 +352,11 @@ async function survey(mainPath, { full = false, by = null } = {}) {
       else if ([...sessions].some((d) => inside(d, key))) row.busy = "a Claude session worked here in the last hour";
       else if (procs.some((c) => c.includes(key + "/") || c.includes(key + '"') || c.endsWith(key))) row.busy = "a node process (dev server?) runs here";
     }
+    if (!row.busy && t.head && t.detached) {
+      // switching away from a detached HEAD whose commits are on no branch would strand them
+      const kept = (await git(["for-each-ref", "--count=1", "--contains", t.head, "--format=%(refname)", "refs/heads", "refs/remotes"], mainPath).catch(() => "")).trim();
+      if (!kept) row.busy = "detached on commits no branch has";
+    }
     if (!row.busy && t.head) row.merged = t.detached || (await isMergedInto(t.path, t.head));
   }
   // dirtiness is the slow check: run it for everything only when listing
@@ -290,7 +390,7 @@ async function resolveTarget(mainPath, target) {
       throw new Error("could not read PR #" + n + " with the GitHub CLI");
     }
     if (info.isCrossRepository) return { kind: "pr-fork", branch: "pr-" + n, n, label: "PR #" + n + " (fork)", title: info.title };
-    return { kind: "branch", branch: info.headRefName, label: "PR #" + n, title: info.title };
+    return { kind: "branch", branch: info.headRefName, n, label: "PR #" + n, title: info.title };
   }
   if (!/^[\w.\-\/]+$/.test(t) || t.startsWith("-") || t.includes("..")) throw new Error("that is not a branch name git would accept here");
   return { kind: "branch", branch: t, label: t };
@@ -318,6 +418,12 @@ async function switchTree(tree, target) {
     if (await refExists(tree, "refs/remotes/origin/" + b)) {
       await git(["switch", "-c", b, "--track", "origin/" + b], tree);
       return "switched to " + b + " (tracking origin/" + b + ")";
+    }
+    if (target.n) {
+      // a merged PR whose branch was deleted on GitHub: GitHub keeps its head as pull/N/head
+      await git(["fetch", "--quiet", "origin", "pull/" + target.n + "/head:" + b], tree);
+      await git(["switch", b], tree);
+      return "restored " + b + " from PR #" + target.n + " (its branch is gone from origin)";
     }
     await git(["fetch", "--quiet", "origin", "main"], tree).catch(() => {});
     await git(["switch", "-c", b, "--no-track", "origin/main"], tree);
@@ -390,14 +496,11 @@ async function mainOf(repo) {
   return trees[0].path;
 }
 
-async function claim(args) {
-  const json = args.includes("--json");
-  const noInstall = args.includes("--no-install");
-  const by = flagValue(args, "--by") || "agent@" + os.hostname() + ":" + process.ppid;
-  const repo = path.resolve(flagValue(args, "--repo") || process.cwd());
-  const target = args.find((a, i) => !a.startsWith("--") && !(i > 0 && ["--repo", "--by"].includes(args[i - 1])));
-  const log = (s) => (json ? process.stderr : process.stdout).write(s + "\n");
-
+/**
+ * Claim a tree for `target` and return { path, target, title, how, install, copied, claimedBy }.
+ * `log` gets progress lines; `noInstall` leaves a stale node_modules for the caller to install.
+ */
+export async function claimTree({ repo, target, by, noInstall = false, quiet = false, log = () => {} }) {
   const mainPath = await mainOf(repo);
   const want = await resolveTarget(mainPath, target);
   const trees = await listWorktrees(mainPath);
@@ -407,6 +510,21 @@ async function claim(args) {
   if (want.kind !== "detach") {
     const holder = trees.find((t) => t.branch === want.branch);
     if (holder) {
+      // git allows a branch in one tree only, so the holder is the answer either way; but a tree in
+      // use is pointed at, never claimed, written to or installed into
+      const row = (await survey(mainPath, { by })).find((r) => norm(r.path) === norm(holder.path));
+      const busy = row && row.busy && row.busy !== "this shell is in it" ? row.busy : null;
+      if (busy)
+        return {
+          path: holder.path,
+          target: want.label,
+          title: want.title || null,
+          how: want.branch + " is already checked out there, and that tree is in use (" + busy + "); work there with its owner, or wait",
+          busy,
+          install: "not checked: tree in use",
+          copied: [],
+          claimedBy: null,
+        };
       tree = holder.path;
       how = want.branch + " is already checked out here";
     }
@@ -434,21 +552,86 @@ async function claim(args) {
     if (noInstall) installed = "needed, not run (--no-install)";
     else {
       log("installing in " + tree + " (pnpm-lock.yaml differs from node_modules)…");
-      installed = (await install(tree, json)) ? "ran: lockfile had changed" : "FAILED: run pnpm install there";
+      installed = (await install(tree, quiet)) ? "ran: lockfile had changed" : "FAILED: run pnpm install there";
     }
   }
+  return { path: tree, target: want.label, title: want.title || null, how, install: installed, copied, claimedBy: by };
+}
 
-  const result = { path: tree, target: want.label, how, install: installed, copied, claimedBy: by };
-  if (json) process.stdout.write(JSON.stringify(result) + "\n");
-  else {
-    log("path     " + tree);
-    log("target   " + want.label + (want.title ? " — " + want.title : ""));
-    log("how      " + how);
-    log("install  " + installed);
-    if (copied.length) log("copied   " + copied.join(", "));
-    log("release  gg release \"" + tree + "\"   (or it expires in " + CLAIM_HOURS + "h)");
+function printClaim(result, json, log, extra = {}) {
+  if (json) {
+    process.stdout.write(JSON.stringify({ ...extra, ...result }) + "\n");
+    return;
   }
-  return installed.startsWith("FAILED") ? 1 : 0;
+  log("path     " + result.path);
+  log("target   " + result.target + (result.title ? " — " + result.title : ""));
+  log("how      " + result.how);
+  log("install  " + result.install);
+  const b = backendOf(result.path);
+  if (b) log("backend  " + b.label + "  (" + b.variable + " in " + b.from + ")");
+  if (result.copied.length) log("copied   " + result.copied.join(", "));
+  log("release  gg release \"" + result.path + "\"   (or it expires in " + CLAIM_HOURS + "h)");
+}
+
+function claimArgs(args) {
+  const json = args.includes("--json");
+  return {
+    json,
+    noInstall: args.includes("--no-install"),
+    by: flagValue(args, "--by") || "agent@" + os.hostname() + ":" + process.ppid,
+    repo: path.resolve(flagValue(args, "--repo") || process.cwd()),
+    positional: args.find((a, i) => !a.startsWith("--") && !(i > 0 && ["--repo", "--by"].includes(args[i - 1]))),
+    log: (s) => (json ? process.stderr : process.stdout).write(s + "\n"),
+  };
+}
+
+async function claim(args) {
+  const a = claimArgs(args);
+  const result = await claimTree({ repo: a.repo, target: a.positional, by: a.by, noInstall: a.noInstall, quiet: a.json, log: a.log });
+  printClaim(result, a.json, a.log);
+  return result.install.startsWith("FAILED") ? 1 : 0;
+}
+
+/** where to iterate on a commit: the PR that owns it, and that PR's branch in a claimed tree */
+export async function iterateOn({ repo, sha, by, noInstall = false, quiet = false, log = () => {} }) {
+  const mainPath = await mainOf(repo);
+  const owner = await owningChange(mainPath, sha);
+  if (!owner.pr) {
+    const short = owner.sha.slice(0, 9);
+    const onOrigin = (await git(["branch", "-r", "--contains", owner.sha, "--format=%(refname:short)"], mainPath))
+      .trim()
+      .split("\n")
+      .filter((r) => r.startsWith("origin/") && r !== "origin/HEAD");
+    const feature = onOrigin.map((r) => r.slice("origin/".length)).filter((b) => !["dev", "uat", "main", "master"].includes(b));
+    if (feature.length === 1) {
+      // pushed, no PR yet: the branch itself is the change
+      log("owner    " + feature[0] + " (pushed, no PR yet)");
+      const result = await claimTree({ repo: mainPath, target: feature[0], by, noInstall, quiet, log });
+      return { ...result, owner: { sha: owner.sha, subject: owner.subject, pr: null, branch: feature[0] } };
+    }
+    if (feature.length > 1) throw new Error(short + " is on several branches with no PR (" + feature.slice(0, 3).join(", ") + "); claim the one you mean");
+    if (onOrigin.length) throw new Error(short + " went into " + onOrigin[0] + " without a pull request, so there is no branch to iterate on");
+    const local = (await git(["branch", "--contains", owner.sha, "--format=%(refname:short)"], mainPath)).trim().split("\n").filter(Boolean);
+    const trees = await listWorktrees(mainPath);
+    const at = local.map((b) => trees.find((t) => t.branch === b)).find(Boolean);
+    throw new Error(
+      short + " isn't on GitHub yet" +
+        (local.length ? "; it's only on " + local.slice(0, 2).join(", ") + (at ? ", checked out in " + path.basename(at.path) : "") : "") +
+        ". Work there, or push it and open a PR"
+    );
+  }
+  log("owner    PR #" + owner.pr.number + " " + owner.pr.headRefName + " → " + owner.pr.baseRefName + " (" + owner.pr.state.toLowerCase() + ")");
+  const result = await claimTree({ repo: mainPath, target: String(owner.pr.number), by, noInstall, quiet, log });
+  return { ...result, owner: { sha: owner.sha, subject: owner.subject, pr: owner.pr } };
+}
+
+async function iterate(args) {
+  const a = claimArgs(args);
+  const result = await iterateOn({ repo: a.repo, sha: a.positional, by: a.by, noInstall: a.noInstall, quiet: a.json, log: a.log });
+  printClaim(result, a.json, a.log);
+  if (!a.json && result.owner.pr && result.owner.pr.state === "MERGED")
+    a.log("note     PR #" + result.owner.pr.number + " is merged; commit on this branch and open a new PR into " + result.owner.pr.baseRefName);
+  return result.install.startsWith("FAILED") ? 1 : 0;
 }
 
 async function release(args) {
@@ -467,14 +650,19 @@ async function trees(args) {
   const rows = await survey(mainPath, { full: true });
   const json = args.includes("--json");
   if (json) {
-    process.stdout.write(JSON.stringify(rows.map(({ path: p, branch, detached, busy, merged }) => ({ path: p, branch, detached, busy, merged }))) + "\n");
+    process.stdout.write(
+      JSON.stringify(
+        rows.map(({ path: p, branch, detached, busy, merged }) => ({ path: p, branch, detached, busy, merged, backend: backendOf(p) }))
+      ) + "\n"
+    );
     return 0;
   }
   const idle = rows.filter((r) => !r.busy).length;
   for (const r of rows) {
     const what = r.detached ? "(detached)" : r.branch || "?";
+    const b = backendOf(r.path);
     const tag = r.busy ? "busy  " + r.busy : "IDLE" + (r.merged ? "  merged" : "");
-    console.log(r.path.padEnd(60) + " " + what.padEnd(44) + " " + tag);
+    console.log(r.path.padEnd(48) + " " + what.padEnd(40) + " " + (b ? b.label : "-").padEnd(7) + " " + tag);
   }
   console.log("\n" + idle + " idle of " + rows.length + "; new trees go under " + defaultWtRoot(mainPath));
   return 0;
@@ -485,6 +673,7 @@ export async function cli(sub, args) {
     if (sub === "claim") return await claim(args);
     if (sub === "release") return await release(args);
     if (sub === "trees") return await trees(args);
+    if (sub === "iterate") return await iterate(args);
     console.error("unknown command " + sub);
     return 2;
   } catch (e) {

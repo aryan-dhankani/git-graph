@@ -148,16 +148,19 @@ instead of adding one. Each new tree is a full dependency install, which can tak
 ```bash
 gg claim <branch | PR number | dev | uat | main>   # prints the path to work in
 gg release [path]                                   # give it back (claims also expire after 8h)
-gg trees                                            # every tree, idle or busy and why
+gg trees                                            # every tree, idle or busy and why, and its backend
+gg iterate <commit sha>                             # claim the branch of the PR that brought a commit in
 ```
 
 `--repo <path>`, `--no-install`, `--json` (one result line on stdout) and `--by <label>` apply.
 
-- **Already checked out somewhere?** That tree is returned as it is.
+- **Already checked out somewhere?** That tree is returned as it is. If it is in use (a session,
+  a dev server, someone's claim), it is only pointed at: nothing is claimed, copied or installed.
 - **Otherwise an idle tree is switched**: detached trees first, then trees whose branch is merged
   into `origin/dev` or `origin/main`, then the longest-untouched. Idle means a clean
   `git status`, no node process running in it, no Claude session there in the last hour, and no
-  live claim. The main checkout and an app's own `.claude/worktrees/*` are never handed out.
+  live claim. A detached tree whose commits are on no branch is never switched, since that would
+  strand them. The main checkout and an app's own `.claude/worktrees/*` are never handed out.
   `dev` / `uat` / `main` detach at `origin/<name>`; a branch that exists nowhere is cut from
   `origin/main` with no upstream. Git's own refusal to switch is passed on; nothing is forced.
 - **Only when nothing is idle** a tree is added in the worktree folder above.
@@ -165,6 +168,28 @@ gg trees                                            # every tree, idle or busy a
   `setup.<repo>.copy` files are copied in when missing.
 
 Run it as `node git-graph.mjs claim …` or `node gg-claim.mjs claim …`.
+
+### Iterate on a commit
+
+To change something you saw on `dev` or `uat`, start from the change that brought it in, not from
+the integration branch. `gg iterate <sha>`, or **Iterate on this** on a commit's hover card, finds
+that change and claims its branch:
+
+- a `Merge pull request #N` commit → PR #N; any other commit → the PRs GitHub associates with it,
+  skipping release PRs (head `dev`/`uat`/`main`), open ones first, then the latest merged;
+- pushed with no PR yet → the one feature branch that has it;
+- a merged PR whose branch was deleted → restored from `pull/N/head`;
+- only local, or committed straight to an integration branch → an error that says where it is.
+
+A merged PR's branch comes back as it was merged; the next change goes out as a new PR.
+
+### Backend per tree
+
+Each worktree row, `gg trees` and `gg claim` show which backend that tree's dev server talks to,
+read as Vite's dev mode reads it (`.env`, `.env.local`, `.env.development`,
+`.env.development.local`, later winning). The variable is `VITE_API_URL`, or `"backendVar"` in
+`~/.claude/git-graph.json`. The host becomes **prod**, **uat**, **dev**, **local** (localhost)
+or **tunnel** (ngrok and the like); anything else shows its host name. Hover for the full URL.
 
 ## Working tree
 
