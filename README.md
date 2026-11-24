@@ -191,6 +191,72 @@ read as Vite's dev mode reads it (`.env`, `.env.local`, `.env.development`,
 `~/.claude/git-graph.json`. The host becomes **prod**, **uat**, **dev**, **local** (localhost)
 or **tunnel** (ngrok and the like); anything else shows its host name. Hover for the full URL.
 
+## The page: four tabs
+
+- **Changes** (the default) is one table built from `/api/changes` below: My changes, To review,
+  Shipped (last 3 days). Each row: the change and its branch, whether it is **on :5173** (live,
+  warm, off), its **backend** (a picker; prod in red), its PR with required checks, dev · uat · main
+  dots, and one action: **Preview**, **Merge to dev**, **Iterate** or **Load + preview**. Branches
+  with no server, no working session, no open PR and nothing unpushed fold under "+ N quiet".
+  Sessions are not repeated here: Claude Code already lists them and says which needs you; a row
+  only names its session. **Merge to dev** asks once (the button turns into "Merge #N into dev?"
+  for six seconds) before it merges.
+- **History** is the commit graph, unchanged.
+- **Release** is the release view, unchanged.
+- **Worktrees** is the old worktree panel on its own tab: create, open a PR, clean up, install.
+
+`/?view=changes|graph|release|worktrees` opens a tab directly. Below 860px wide the table turns
+into one card per row.
+
+## Changes API (the page and the Claude Code panel read the same thing)
+
+gg's Changes tab and a Claude Code panel beside a session both read one endpoint, so they always agree.
+Sessions themselves (chat, answering, who needs you) stay in Claude Code; gg only says which session
+a branch belongs to.
+
+`GET /api/changes?repo=<id>` (`&force=1` skips the 20-second cache):
+
+```js
+{
+  repo: "liveintent-panel", slug: "owner/repo", me: "<gh login>", at: 1795505000000,
+  prError: null,                       // or why PRs could not be read
+  backends: ["prod", "uat", "dev"],    // what /api/backend can switch to
+  onPort: { port: 5173, branch: "design/ph-polish", worktree: { path, name, id } } | null,
+  changes: [{
+    branch: "feature/x",
+    title: "PR title" | null,
+    kind: "mine" | "review" | "shipped",
+    author: "<gh login>" | null,
+    worktree: { path, name, id, main } | null,      // id is the repo id the other endpoints take
+    backend: { label, url, from, variable } | null, // label: prod | uat | dev | local | tunnel | <host>
+    dev: { status: "live" | "warm" | "booting" | "off" },   // live = the one on onPort.port
+    pr: { number, title, url, state: "open" | "merged", draft, review, base, mergeable,
+          checks: "pass" | "fail" | "pending" | null,      // required checks only (the base's rulesets)
+          failing: [names], optionalFailing: [names] } | null,
+    stages: { dev: bool, uat: bool, main: bool },   // is the branch tip in origin/dev, origin/uat, origin/main
+    session: { title, state: "working" | "blocked" | "waiting" | "idle" } | null,
+    unpushed: 3 | null,                             // commits ahead of its upstream; null = no upstream
+    mergedAt: "ISO date" | null,
+  }]
+}
+```
+
+- **mine**: every branch checked out in a worktree (main checkout included), plus my open PRs with no tree.
+- **review**: open PRs by others that ask me to review or target `dev`.
+- **shipped**: my PRs merged in the last 3 days. A tree whose PR merged earlier than that is left out.
+- Order within a kind: on the port, then a working session, then an open PR, then the rest.
+
+Actions (all `POST` with header `x-git-graph: 1`; errors come back as `409 { error }` in plain words):
+
+| Action | Request | Notes |
+| --- | --- | --- |
+| Preview | `/api/dev?repo=<worktree.id>` | boots or wakes that tree's server and puts it on the shared port; `&action=stop` stops it |
+| Install | `/api/install?repo=<worktree.id>` | skipped when node_modules already matches the lockfile |
+| Backend | `/api/backend?repo=<worktree.id>&to=<label>` | rewrites `VITE_API_URL` in that tree's `.env.local` only, then restarts its server if it was running (a warm one stays warm). The main checkout needs `&main=1`. Choices come from the main checkout's `.env` lines, or `backends.<repo>` in `~/.claude/git-graph.json` |
+| Load + preview | `/api/claim?repo=<id>&target=<PR number or branch>` | claims an idle tree (never one in use), returns `{ path, name, id, install, busy? }`; then Preview it |
+| Iterate | `/api/iterate?repo=<id>&sha=<commit>` | the PR that brought the commit in, claimed as above |
+| Merge to dev | `/api/merge?repo=<id>&number=<PR>` | merge commit; refuses unless the PR is open, not a draft, targets `dev`, has no conflicts and its required checks pass; one merge at a time. Ask the person first |
+
 ## Working tree
 
 A collapsible strip above the graph, grouped the way an editor does it: merge conflicts, staged,
