@@ -258,10 +258,22 @@ const wtMeta = new Map();
  * Linked worktrees usually live nowhere near their repo (C:wt-uat for a repo in
  * Documents), so the folder scan can't find them — ask git instead.
  */
-async function expandWorktrees() {
+// One scan at a time: a request that arrives mid-scan waits for that scan instead of
+// starting its own (overlapping scans fought over git and none ever finished).
+let expanding = null;
+function expandWorktrees() {
+  if (!expanding) expanding = expandOnce().finally(() => (expanding = null));
+  return expanding;
+}
+
+async function expandOnce() {
+  // Every worktree of a repo lists the same set, so ask each repo once: skip known
+  // worktrees and anything an earlier listing already covered.
+  const listed = new Set();
   for (const r of [...repos]) {
-    if (r.gone) continue;
+    if (r.gone || r.worktree || listed.has(norm(r.path))) continue;
     const list = await worktreesOf(r.path);
+    for (const w of list) listed.add(norm(w.path));
     if (list.length < 2) continue;
     const main = list[0];
     for (const w of list.slice(1)) {
