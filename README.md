@@ -214,7 +214,11 @@ gg's Changes tab and a Claude Code panel beside a session both read one endpoint
 Sessions themselves (chat, answering, who needs you) stay in Claude Code; gg only says which session
 a branch belongs to.
 
-`GET /api/changes?repo=<id>` (`&force=1` skips the 20-second cache):
+`GET /api/changes?repo=<id>` answers at once with the last answer gg has, marked `stale: true` when it is
+over 20 seconds old, and refreshes behind it; a `changes` event on `/api/events` says when the refresh
+landed. `&force=1` waits for a fresh read. The last answer, the stage checks and the required checks are
+kept in `~/.claude/git-graph-changes.json`, so a restarted gg paints in seconds instead of a cold read
+(about 100s with 50 trees).
 
 ```js
 {
@@ -237,14 +241,20 @@ a branch belongs to.
     session: { title, state: "working" | "blocked" | "waiting" | "idle" } | null,
     unpushed: 3 | null,                             // commits ahead of its upstream; null = no upstream
     mergedAt: "ISO date" | null,
-  }]
+    edited: "ISO date" | null,   // last commit, last checkout (logs/HEAD) or a Claude session in its tree
+  }],
+  stale: false, refreshing: false, refreshError: null,
 }
 ```
 
 - **mine**: every branch checked out in a worktree (main checkout included), plus my open PRs with no tree.
 - **review**: open PRs by others that ask me to review or target `dev`.
 - **shipped**: my PRs merged in the last 3 days. A tree whose PR merged earlier than that is left out.
-- Order within a kind: on the port, then a working session, then an open PR, then the rest.
+- Order: newest `edited` first.
+
+`GET /api/servers?repo=<id>` lists every Vite dev server running in the repo's trees, whoever started it
+(gg's pool, another Claude session's preview, a terminal), read from the process list:
+`{ servers: [{ pid, port, url, path, name, branch, detached, gg, live, backend }] }`.
 
 Actions (all `POST` with header `x-git-graph: 1`; errors come back as `409 { error }` in plain words):
 
@@ -253,7 +263,7 @@ Actions (all `POST` with header `x-git-graph: 1`; errors come back as `409 { err
 | Preview | `/api/dev?repo=<worktree.id>` | boots or wakes that tree's server and puts it on the shared port; `&action=stop` stops it |
 | Install | `/api/install?repo=<worktree.id>` | skipped when node_modules already matches the lockfile |
 | Backend | `/api/backend?repo=<worktree.id>&to=<label>` | rewrites `VITE_API_URL` in that tree's `.env.local` only, then restarts its server if it was running (a warm one stays warm). The main checkout needs `&main=1`. Choices come from the main checkout's `.env` lines, or `backends.<repo>` in `~/.claude/git-graph.json` |
-| Load + preview | `/api/claim?repo=<id>&target=<PR number or branch>` | claims an idle tree (never one in use), returns `{ path, name, id, install, busy? }`; then Preview it |
+| Load + preview | `/api/claim?repo=<id>&target=<PR number, branch, dev, uat or main>` | claims an idle tree (never one in use), returns `{ path, name, id, install, busy? }`; then Preview it. For `dev`/`uat`/`main` it reuses the tree the same claimant used for that ref last time, which skips surveying every tree (59s to 12s here) |
 | Iterate | `/api/iterate?repo=<id>&sha=<commit>` | the PR that brought the commit in, claimed as above |
 | Merge to dev | `/api/merge?repo=<id>&number=<PR>` | merge commit; refuses unless the PR is open, not a draft, targets `dev`, has no conflicts and its required checks pass; one merge at a time. Ask the person first |
 
@@ -390,10 +400,24 @@ Spec-sheet look: JetBrains Mono micro-labels, hairlines, token-based colours, no
 the same aesthetic as the rest of Aryan's internal tooling. Lane colours carry all the hue; the
 chrome stays quiet.
 
+## The Claude Code panel (`gg-panel/`)
+
+A mod that shows gg beside a session. Copy the folder to `~/.claude/mods/gg-panel`; `/gg` opens it.
+
+- **Checked out here**: the full branch of the session's folder, read from git itself, or the commit when detached.
+- **Latest dev / Latest uat · prod data**: claims a tree at the newest `origin/dev` or `origin/uat`, points it at
+  prod, installs only if the lockfile changed, boots it on the shared port, and says done only once Vite answers.
+  Each step is named while it runs.
+- **Running dev servers**: every server in the repo's trees (`/api/servers`), with Open.
+- **My changes** newest edit first, with **Show all** for the rest of every list.
+- **When an action fails** the panel keeps the error, gg's answer or the dev server's log tail, and offers
+  **Ask Claude to fix**: it sends the session a brief with the failure, the logs and where the code lives.
+
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `git-graph.mjs` | The server, the proxy and the page |
+| `gg-panel/` | The Claude Code panel mod (above) |
 | `gg-claim.mjs` | `gg claim` / `release` / `trees`, and the worktree-folder and lockfile checks the server uses; keep it next to `git-graph.mjs` |
 | `~/.claude/git-graph-repos.json` | Optional saved repo paths for the picker (auto-created) |

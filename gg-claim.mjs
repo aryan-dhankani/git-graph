@@ -529,6 +529,17 @@ export async function claimTree({ repo, target, by, noInstall = false, quiet = f
       how = want.branch + " is already checked out here";
     }
   }
+  // dev / uat / main: the tree this same claimant used for that ref last time, if it is still claimed
+  // and clean, skips the survey of every tree (about a minute with 50 of them)
+  if (!tree && want.kind === "detach" && by) {
+    for (const t of trees) {
+      const c = readClaim(t.path);
+      if (!c || c.by !== by || c.branch !== want.label || (await isDirty(t.path))) continue;
+      tree = t.path;
+      how = "reused its own " + want.label + " tree; " + (await switchTree(tree, want));
+      break;
+    }
+  }
   if (!tree) {
     const rows = await survey(mainPath, { by });
     for (const r of rank(rows)) {

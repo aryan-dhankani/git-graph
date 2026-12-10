@@ -1,0 +1,6 @@
+{
+  "name": "gg-panel",
+  "version": "0.1.0",
+  "description": "gg beside the chat: what's on :5173, each change's backend, PR and stage, with Preview, Load and Merge to dev",
+  "types": "./types/index.d.ts"
+}
