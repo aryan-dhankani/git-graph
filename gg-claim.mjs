@@ -308,16 +308,17 @@ async function isDirty(tree) {
   }
 }
 
-async function isMergedInto(tree, sha) {
+/**
+ * tips of every local branch already merged into origin/dev or origin/main: two git calls for all
+ * trees, instead of two `merge-base --is-ancestor` per tree (about 36 s over 60 trees)
+ */
+async function mergedBranchTips(mainPath) {
+  const tips = new Set();
   for (const base of ["origin/dev", "origin/main"]) {
-    try {
-      await git(["merge-base", "--is-ancestor", sha, base], tree);
-      return true;
-    } catch {
-      // not in this one
-    }
+    const out = await git(["for-each-ref", "--merged", base, "--format=%(objectname)", "refs/heads"], mainPath).catch(() => "");
+    for (const sha of out.split("\n")) if (sha.trim()) tips.add(sha.trim());
   }
-  return false;
+  return tips;
 }
 
 function lastTouched(tree) {
@@ -329,12 +330,30 @@ function lastTouched(tree) {
   }
 }
 
+/**
+ * fn over items, at most `limit` at once, results in input order. The per-tree git checks are each
+ * 0.5–4 s on Windows; run one after another over 60 trees they took 60–90 s, past the panel's 30 s.
+ */
+const GIT_PARALLEL = 8;
+async function pool(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
 /** every tree with the reason it is busy (or null when idle), cheapest checks first */
 async function survey(mainPath, { full = false, by = null } = {}) {
   const trees = await listWorktrees(mainPath);
   const main = trees[0];
   const sessions = activeSessionDirs();
-  const procs = await processCommandLines();
+  const [procs, mergedTips] = await Promise.all([processCommandLines(), mergedBranchTips(mainPath)]);
   const self = norm(process.cwd());
   const rows = [];
   for (const t of trees) {
@@ -352,15 +371,22 @@ async function survey(mainPath, { full = false, by = null } = {}) {
       else if ([...sessions].some((d) => inside(d, key))) row.busy = "a Claude session worked here in the last hour";
       else if (procs.some((c) => c.includes(key + "/") || c.includes(key + '"') || c.endsWith(key))) row.busy = "a node process (dev server?) runs here";
     }
-    if (!row.busy && t.head && t.detached) {
+  }
+  // the git checks below are the slow part: run them across trees in parallel
+  await pool(rows, GIT_PARALLEL, async (row) => {
+    if (!row.busy && row.head && row.detached) {
       // switching away from a detached HEAD whose commits are on no branch would strand them
-      const kept = (await git(["for-each-ref", "--count=1", "--contains", t.head, "--format=%(refname)", "refs/heads", "refs/remotes"], mainPath).catch(() => "")).trim();
+      const kept = (await git(["for-each-ref", "--count=1", "--contains", row.head, "--format=%(refname)", "refs/heads", "refs/remotes"], mainPath).catch(() => "")).trim();
       if (!kept) row.busy = "detached on commits no branch has";
     }
-    if (!row.busy && t.head) row.merged = t.detached || (await isMergedInto(t.path, t.head));
-  }
-  // dirtiness is the slow check: run it for everything only when listing
-  if (full) for (const r of rows) if (!r.busy && (await isDirty(r.path))) r.busy = "uncommitted or untracked changes";
+    // an attached tree's HEAD is its branch tip, so a merged branch shows up by its sha
+    if (!row.busy && row.head) row.merged = row.detached || mergedTips.has(row.head);
+  });
+  // dirtiness is the slowest check: run it for everything only when listing
+  if (full)
+    await pool(rows, GIT_PARALLEL, async (r) => {
+      if (!r.busy && (await isDirty(r.path))) r.busy = "uncommitted or untracked changes";
+    });
   return rows;
 }
 
@@ -534,7 +560,8 @@ export async function claimTree({ repo, target, by, noInstall = false, quiet = f
   if (!tree && want.kind === "detach" && by) {
     for (const t of trees) {
       const c = readClaim(t.path);
-      if (!c || c.by !== by || c.branch !== want.label || (await isDirty(t.path))) continue;
+      if (!c || c.by !== by || c.branch !== want.label) continue;
+      if (await isDirty(t.path)) continue;
       tree = t.path;
       how = "reused its own " + want.label + " tree; " + (await switchTree(tree, want));
       break;
@@ -542,12 +569,16 @@ export async function claimTree({ repo, target, by, noInstall = false, quiet = f
   }
   if (!tree) {
     const rows = await survey(mainPath, { by });
-    for (const r of rank(rows)) {
-      if (await isDirty(r.path)) continue;
+    const ranked = rank(rows);
+    // check dirtiness a batch at a time, in parallel, and take the best-ranked clean tree
+    for (let i = 0; !tree && i < ranked.length; i += GIT_PARALLEL) {
+      const batch = ranked.slice(i, i + GIT_PARALLEL);
+      const dirty = await Promise.all(batch.map((r) => isDirty(r.path)));
+      const r = batch.find((_, j) => !dirty[j]);
+      if (!r) continue;
       tree = r.path;
       how = (r.detached ? "reused an idle detached tree; " : r.merged ? "reused a tree whose branch is merged; " : "reused an idle tree; ") +
         (await switchTree(tree, want));
-      break;
     }
   }
   if (!tree) {

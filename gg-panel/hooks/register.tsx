@@ -59,7 +59,17 @@ async function getJson($: Dollar, url: string): Promise<unknown> {
 }
 
 async function post($: Dollar, path: string): Promise<{ ok: boolean; body: Record<string, unknown> }> {
-  const res = await $.http.fetch(GG + path, { method: 'POST', headers: { 'x-git-graph': '1' } })
+  const send = () => $.http.fetch(GG + path, { method: 'POST', headers: { 'x-git-graph': '1' } })
+  let res
+  try {
+    res = await send()
+  } catch (e) {
+    // $.http.fetch gives up at 30 s, but gg keeps going and finishes the claim. Asking again lands on
+    // gg's quick path (this claimant's own tree for that target), so it answers well inside the limit.
+    // Only a claim is safe to repeat.
+    if (!path.startsWith('/api/claim') || !/aborted|timed? ?out/i.test(String(e))) throw e
+    res = await send()
+  }
   let body: Record<string, unknown> = {}
   try {
     body = JSON.parse(res.text)
@@ -462,52 +472,127 @@ export const register: Register = on => {
         return `latest ${ref} on prod data is live on :${s.onPort?.port ?? 'the dev port'} (${claimed.body.name})`
       })
 
+
+    /* ---- look: B · status cards. Colour is state: a change's dot says what it needs ---- */
+
+    type Tone = 'success' | 'warning' | 'error' | 'suggestion' | 'merged' | 'subtle'
+    const toneOf = (c: Change): Tone => {
+      if (isOnPort(s, c)) return 'suggestion'
+      if (c.pr?.state === 'merged') return 'merged'
+      if (c.pr?.state === 'open') {
+        if (c.pr.checks === 'fail' || c.pr.mergeable === 'CONFLICTING') return 'error'
+        if (c.pr.checks === 'pending') return 'warning'
+        if (c.pr.checks === 'pass') return 'success'
+      }
+      return 'subtle'
+    }
+    const dot = (tone: Tone, key: string) => (
+      <Text key={key} color={tone}>
+        {tone === 'subtle' ? '○' : '●'}
+      </Text>
+    )
+    const label = (text: string) => (
+      <Text size="caption" weight="medium" dimColor>
+        {text}
+      </Text>
+    )
+    const chip = (key: string, text: string, color?: string) => (
+      <Box key={key} borderStyle="round" borderDimColor paddingX={1}>
+        <Text size="caption" color={color}>
+          {text}
+        </Text>
+      </Box>
+    )
+    // prod is the normal case here, so only a tree on something else says so
+    const otherBackend = (c: Change) => (c.backend && c.backend.label !== 'prod' ? c.backend.label : null)
+    const stages = (c: Change) => (
+      <Text size="caption" mono dimColor>
+        dev{c.stages.dev ? '●' : '○'} uat{c.stages.uat ? '●' : '○'} main{c.stages.main ? '●' : '○'}
+      </Text>
+    )
+
     const row = (c: Change, isSelf: boolean) => (
-      <Box flexDirection="column" key={'row-' + c.branch} paddingX={1} borderStyle={isSelf ? 'round' : undefined}>
-        <Box gap={1} justifyContent="space-between">
-          <Text bold={isSelf}>{short(c.branch)}</Text>
-          <Box gap={1}>
-            {c.backend && <Text color={c.backend.label === 'prod' ? 'error' : 'subtle'}>{c.backend.label}</Text>}
+      <Box flexDirection="column" key={'row-' + c.branch} paddingY={0}>
+        <Box gap={1} justifyContent="space-between" alignItems="center">
+          <Box gap={1} alignItems="center" flexShrink={1}>
+            {dot(toneOf(c), 'dot-' + c.branch)}
+            <Text weight={isSelf ? 'semibold' : 'regular'} wrap="truncate-end">
+              {short(c.branch)}
+            </Text>
+            {isSelf && chip('here-' + c.branch, 'here')}
+          </Box>
+          <Box gap={1} alignItems="center">
+            {otherBackend(c) && <Text size="caption" color="warning">{otherBackend(c)}</Text>}
             {isOnPort(s, c) ? (
-              <Text color="suggestion">● :{s.onPort?.port}</Text>
+              <Text size="caption" color="suggestion">
+                on :{s.onPort?.port}
+              </Text>
+            ) : canMerge(c) ? (
+              <Button key={'merge-' + c.branch} label="Merge" variant="primary" onPress={() => merge(c)} />
             ) : c.worktree && c.worktree.id !== null ? (
               <Button key={'preview-' + c.branch} label="Preview" onPress={() => preview(c)} />
             ) : null}
-            {canMerge(c) && <Button key={'merge-' + c.branch} label="Merge to dev" onPress={() => merge(c)} />}
           </Box>
         </Box>
-        <Box gap={1} justifyContent="space-between">
-          <Text dimColor>
+        <Box gap={1} justifyContent="space-between" paddingLeft={2}>
+          <Text size="caption" dimColor wrap="truncate-end">
             {prWords(c)}
             {c.edited ? ` · ${ago(c.edited, s.at)}` : ''}
-            {isSelf ? ' · checked out here' : c.session ? ` · ${c.session.title}` : ''}
+            {!isSelf && c.session ? ` · ${c.session.title}` : ''}
           </Text>
-          <Text dimColor>{stageWords(c)}</Text>
+          {stages(c)}
         </Box>
+        {/* Merge took Preview's place; keep Preview reachable for a mergeable tree */}
+        {canMerge(c) && !isOnPort(s, c) && c.worktree && c.worktree.id !== null && (
+          <Box paddingLeft={2}>
+            <Button key={'preview2-' + c.branch} label="Preview" plain onPress={() => preview(c)} />
+          </Box>
+        )}
+      </Box>
+    )
+
+    const card = (key: string, children: unknown[]) => (
+      <Box key={key} flexDirection="column" gap={1} borderStyle="round" borderDimColor paddingX={1} paddingY={1}>
+        {children as never}
       </Box>
     )
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box justifyContent="space-between">
-          <Text bold>gg · {s.repo}</Text>
-          <Text dimColor>{working ? `${working}…` : err ? 'gg not answering' : 'live'}</Text>
+        <Box justifyContent="space-between" alignItems="center">
+          <Text size="heading" weight="semibold">
+            gg · {s.repo}
+          </Text>
+          {err ? (
+            <Text size="caption" color="error">
+              ● gg not answering
+            </Text>
+          ) : (
+            <Text size="caption" color={working ? 'suggestion' : 'success'}>
+              {working ? '⟳ working' : '● live'}
+            </Text>
+          )}
         </Box>
 
-        {/* what is happening right now, in full: the header's corner truncates */}
-        {working && <Text color="suggestion">⟳ {working}…</Text>}
+        {/* what is happening right now, in full */}
+        {working && (
+          <Text size="caption" color="suggestion">
+            {working}…
+          </Text>
+        )}
 
         {/* the last action that failed, with a way to hand it to Claude */}
         {failed_ && !working && (
-          <Box flexDirection="column" borderStyle="round" borderColor="error" paddingX={1}>
-            <Text color="error" bold>
+          <Box flexDirection="column" gap={1} borderStyle="round" borderColor="error" paddingX={1} paddingY={1}>
+            <Text color="error" weight="semibold">
               ✗ {failed_.label} failed
             </Text>
-            <Text>{failed_.message}</Text>
+            <Text size="footnote">{failed_.message}</Text>
             <Box gap={1} flexWrap="wrap">
               <Button
                 key="debug"
                 label="Ask Claude to fix"
+                variant="primary"
                 onPress={async () => {
                   await update($, failure, () => null)
                   await $.prompt.submit({ text: debugBrief(failed_, s) })
@@ -521,108 +606,142 @@ export const register: Register = on => {
                   $.ui.toast(r.isCopied ? 'Copied' : "Couldn't copy")
                 }}
               />
-              <Button key="dismiss" label="Dismiss" onPress={() => update($, failure, () => null)} />
+              <Button key="dismiss" label="Dismiss" plain onPress={() => update($, failure, () => null)} />
             </Box>
           </Box>
         )}
 
-        {/* the first thing to read: what this session's folder has checked out, full name */}
-        <Box flexDirection="column" borderStyle="round" paddingX={1}>
-          <Text dimColor>CHECKED OUT HERE · {s.checkedOut?.folder ?? self?.worktree?.name ?? '?'}</Text>
-          <Text bold color={s.checkedOut && !s.checkedOut.branch ? 'warning' : undefined}>
+        {/* card 1: what this session's folder has checked out */}
+        {card('here', [
+          label(`Checked out here · ${s.checkedOut?.folder ?? self?.worktree?.name ?? '?'}`),
+          <Text key="here-branch" mono weight="semibold" color={s.checkedOut && !s.checkedOut.branch ? 'warning' : undefined}>
             {s.checkedOut
-              ? (s.checkedOut.branch ?? `no branch (detached at ${s.checkedOut.sha ?? '?'})`)
+              ? (s.checkedOut.branch ?? `no branch · detached at ${s.checkedOut.sha ?? '?'}`)
               : (self?.branch ?? 'not a git folder')}
-          </Text>
-          {self && <Text dimColor>{prWords(self)}</Text>}
-        </Box>
+          </Text>,
+          <Box key="here-chips" gap={1} flexWrap="wrap" alignItems="center">
+            {self?.backend && chip('be', self.backend.label, self.backend.label === 'prod' ? 'error' : 'success')}
+            {self && chip('pr', self.pr ? prWords(self) : 'no PR')}
+            {self && (self.unpushed ?? 0) > 0 && chip('up', `${self.unpushed} unpushed`, 'warning')}
+            {self && stages(self)}
+          </Box>,
+          self && self.worktree ? (
+            <Box key="here-backend" gap={1} alignItems="center" flexWrap="wrap">
+              <Text size="caption" dimColor>
+                Switch backend
+              </Text>
+              {['prod', 'uat', 'dev']
+                .filter(to => self.backend?.label !== to)
+                .map(to => (
+                  <Button key={'be-' + to} label={to} plain onPress={() => setBackend(self, to)} />
+                ))}
+            </Box>
+          ) : null,
+        ])}
 
-        <Box flexDirection="column">
-          <Text dimColor>On localhost:{s.onPort?.port ?? '—'}</Text>
-          <Text>{s.onPort?.branch ?? s.onPort?.worktree?.name ?? 'nothing running'}</Text>
-          <Box gap={1} flexWrap="wrap">
-            <Button key="latest-dev" label="Latest dev · prod data" onPress={() => latest('dev')} />
-            <Button key="latest-uat" label="Latest uat · prod data" onPress={() => latest('uat')} />
-          </Box>
-          {self && self.worktree && (
-            <Box gap={1}>
-              <Text dimColor>this session's backend</Text>
-              {['prod', 'uat', 'dev'].map(to =>
-                self.backend?.label === to ? (
-                  <Text key={'be-' + to} color={to === 'prod' ? 'error' : 'success'} bold>
-                    {to}
+        {/* card 2: what is running, and the quick way to put dev or uat on prod data */}
+        {card('servers', [
+          <Box key="srv-head" justifyContent="space-between" alignItems="center">
+            {label(`Dev servers · ${running ? `${running.length} running` : 'reading…'}`)}
+            <Text size="caption" dimColor>
+              :{s.onPort?.port ?? '—'} {s.onPort ? (short(s.onPort.branch ?? '') || s.onPort.worktree?.name) : 'free'}
+            </Text>
+          </Box>,
+          ...(running ?? []).map(sv => (
+            <Box key={'srv-' + sv.pid} justifyContent="space-between" alignItems="center" gap={1}>
+              <Box gap={1} alignItems="center" flexShrink={1}>
+                <Text color={sv.live ? 'suggestion' : 'success'}>●</Text>
+                <Text mono tabular weight="medium">
+                  {sv.port}
+                </Text>
+                <Text wrap="truncate-end">{sv.branch ? short(sv.branch) : `${sv.name} (detached)`}</Text>
+                {sv.backend && sv.backend.label !== 'prod' && (
+                  <Text size="caption" color="warning">
+                    {sv.backend.label}
+                  </Text>
+                )}
+              </Box>
+              <Button
+                key={'open-' + sv.pid}
+                label="Open"
+                plain
+                onPress={() => act($, 'open', async () => (await shellOpen($, `Start-Process '${sv.url}'`), null), false)}
+              />
+            </Box>
+          )),
+          running && running.length === 0 ? (
+            <Text key="srv-none" size="caption" dimColor>
+              Nothing running in this repo's worktrees.
+            </Text>
+          ) : null,
+          <Box key="srv-latest" gap={1} alignItems="center" flexWrap="wrap">
+            <Button key="latest-dev" label="Latest dev" onPress={() => latest('dev')} />
+            <Button key="latest-uat" label="Latest uat" onPress={() => latest('uat')} />
+            <Text size="caption" dimColor>
+              on prod data, on :{s.onPort?.port ?? 5173}
+            </Text>
+          </Box>,
+        ])}
+
+        {/* your changes, newest edit first */}
+        <Box justifyContent="space-between" alignItems="center">
+          {label(`Your changes · ${mine.length}`)}
+          {(hidden > 0 || all) && (
+            <Button key="show-all" label={all ? 'Show fewer' : `Show all · ${hidden} more`} plain onPress={toggleAll} />
+          )}
+        </Box>
+        <Box flexDirection="column" gap={1}>
+          {shownMine.map(c => row(c, c === self))}
+        </Box>
+        {!all && mine.length > shownMine.length && (
+          <Button key="show-all-mine" label={`Show ${mine.length - shownMine.length} more`} plain onPress={toggleAll} />
+        )}
+
+        {label(`To review · ${review.length}`)}
+        {review.length === 0 && (
+          <Text size="caption" dimColor>
+            Nothing waiting on you.
+          </Text>
+        )}
+        <Box flexDirection="column" gap={1}>
+          {(all ? review : review.slice(0, REVIEW_SHOWN)).map(c => (
+            <Box flexDirection="column" key={'rev-' + c.branch}>
+              <Box gap={1} justifyContent="space-between" alignItems="center">
+                <Box gap={1} alignItems="center" flexShrink={1}>
+                  {dot(toneOf(c), 'rdot-' + c.branch)}
+                  <Text wrap="truncate-end">{short(c.branch)}</Text>
+                </Box>
+                {isOnPort(s, c) ? (
+                  <Text size="caption" color="suggestion">
+                    on :{s.onPort?.port}
                   </Text>
                 ) : (
-                  <Button key={'be-' + to} label={to} onPress={() => setBackend(self, to)} />
-                ),
-              )}
-            </Box>
-          )}
-        </Box>
-
-        {/* every dev server in this repo's trees, whoever started it */}
-        {running && running.length > 0 && (
-          <Box flexDirection="column">
-            <Text dimColor>RUNNING DEV SERVERS · {running.length}</Text>
-            {running.map(sv => (
-              <Box key={'srv-' + sv.pid} justifyContent="space-between" gap={1}>
-                <Box flexDirection="column">
-                  <Text bold={sv.live}>
-                    :{sv.port} {sv.name}
-                    {sv.live ? ' ● live' : ''}
-                  </Text>
-                  <Text dimColor>
-                    {sv.branch ? short(sv.branch) : 'detached'}
-                    {sv.backend ? ` · ${sv.backend.label}` : ''}
-                    {sv.gg ? ' · gg' : ''}
-                  </Text>
-                </Box>
-                <Button
-                  key={'open-' + sv.pid}
-                  label="Open"
-                  onPress={() => act($, 'open', async () => (await shellOpen($, `Start-Process '${sv.url}'`), null), false)}
-                />
+                  <Button key={'load-' + c.branch} label="Load + preview" onPress={() => load(c)} />
+                )}
               </Box>
-            ))}
-          </Box>
-        )}
-
-        <Box justifyContent="space-between">
-          <Text dimColor>MY CHANGES · {mine.length} · latest edit first</Text>
-          {(hidden > 0 || all) && (
-            <Button key="show-all" label={all ? 'Show fewer' : `Show all (${hidden} hidden)`} onPress={toggleAll} />
-          )}
-        </Box>
-        {shownMine.map(c => row(c, c === self))}
-        {!all && mine.length > shownMine.length && (
-          <Button key="show-all-mine" label={`Show ${mine.length - shownMine.length} more`} onPress={toggleAll} />
-        )}
-
-        <Text dimColor>TO REVIEW · {review.length}</Text>
-        {review.length === 0 && <Text dimColor>Nothing waiting.</Text>}
-        {(all ? review : review.slice(0, REVIEW_SHOWN)).map(c => (
-          <Box flexDirection="column" key={'rev-' + c.branch} paddingX={1}>
-            <Box gap={1} justifyContent="space-between">
-              <Text>{short(c.branch)}</Text>
-              {isOnPort(s, c) ? (
-                <Text color="suggestion">● :{s.onPort?.port}</Text>
-              ) : (
-                <Button key={'load-' + c.branch} label="Load + preview" onPress={() => load(c)} />
-              )}
+              <Box paddingLeft={2}>
+                <Text size="caption" dimColor>
+                  {c.author ?? '?'} · {prWords(c)}
+                </Text>
+              </Box>
             </Box>
-            <Text dimColor color={c.pr?.checks === 'fail' ? 'error' : undefined}>
-              {c.author ?? '?'} · {prWords(c)}
-            </Text>
-          </Box>
-        ))}
+          ))}
+        </Box>
 
-        {shipped.length > 0 && <Text dimColor>SHIPPED · {shipped.length}</Text>}
-        {(all ? shipped : shipped.slice(0, 3)).map(c => (
-          <Box key={'ship-' + c.branch} paddingX={1} justifyContent="space-between">
-            <Text dimColor>{short(c.branch)}</Text>
-            <Text dimColor>{stageWords(c)}</Text>
-          </Box>
-        ))}
+        {shipped.length > 0 && label(`Shipped · ${shipped.length}`)}
+        <Box flexDirection="column">
+          {(all ? shipped : shipped.slice(0, 3)).map(c => (
+            <Box key={'ship-' + c.branch} justifyContent="space-between" gap={1}>
+              <Box gap={1} alignItems="center" flexShrink={1}>
+                <Text color="merged">●</Text>
+                <Text size="footnote" dimColor wrap="truncate-end">
+                  {short(c.branch)}
+                </Text>
+              </Box>
+              {stages(c)}
+            </Box>
+          ))}
+        </Box>
       </Box>
     )
   })

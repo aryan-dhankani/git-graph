@@ -130,8 +130,10 @@ if (!IS_CHILD) {
   };
 
   // watch the folder rather than the file: atomic writes replace the file under the watcher
+  // gg-claim.mjs is imported by the server, so a change there needs a restart too
+  const RELOAD = new Set([SELF, path.join(path.dirname(SELF), "gg-claim.mjs")]);
   fs.watch(path.dirname(SELF), (event, name) => {
-    if (name && path.resolve(path.dirname(SELF), String(name)) === SELF) onChange();
+    if (name && RELOAD.has(path.resolve(path.dirname(SELF), String(name)))) onChange();
   });
 
   process.on("SIGINT", () => {
@@ -333,7 +335,14 @@ function save(list) {
   }
 }
 
-const repoAt = (id) => repos[Number(id)] || repos[0];
+// no id means the launch repo; an id gg doesn't know is refused, never quietly swapped for the
+// launch repo (right after a restart that booted the main checkout instead of the tree asked for)
+const repoAt = (id) => {
+  if (id === null || id === undefined || id === "") return repos[0];
+  const r = repos[Number(id)];
+  if (!r) throw new Error("gg doesn't know repo id " + id + " (it may have just restarted); reload and try again");
+  return r;
+};
 
 // "Copy as path" on Windows wraps the path in quotes; drag-and-drop can add whitespace
 const clean = (p) => (p || "").trim().replace(/^["']|["']$/g, "").trim();
@@ -2745,6 +2754,14 @@ async function switchBackend(repo, to, allowMain) {
   const url = choices[to];
   if (!url) throw new Error("no " + to + " backend known; add it under backends." + path.basename(main) + " in ~/.claude/git-graph.json");
   if (norm(repo.path) === norm(main) && !allowMain) throw new Error("that is the main checkout; confirm to write its .env.local");
+  // already talking to that backend: write nothing and leave a running server alone. Restarting it
+  // here made "Latest uat · prod data" reboot a tree that only needed the new commits, which Vite
+  // picks up by itself.
+  const already = backendOf(repo.path);
+  if (already && already.url === url) {
+    console.log("backend: " + repo.name + " already on " + to);
+    return { backend: already, restarted: false, unchanged: true, warning: null, file: null };
+  }
   const variable = readConfig().backendVar || "VITE_API_URL";
   const file = path.join(repo.path, ".env.local");
   let text = "";
@@ -3384,9 +3401,14 @@ const server = http.createServer(async (req, res) => {
       const repo = repoAt(url.searchParams.get("repo"));
       const target = String(url.searchParams.get("target") || "");
       if (!/^#?\d+$/.test(target) && !/^[\w.\-\/]+$/.test(target)) throw new Error("give a branch or PR number");
+      const t0 = Date.now();
       const main = await mainWorktreeOf(repo);
+      const t1 = Date.now();
       const out = await claimTree({ repo: main, target, by: "gg page", noInstall: true });
+      const t2 = Date.now();
       const added = out.busy ? repos.find((r) => norm(r.path) === norm(out.path)) || null : await registerWorktree(out.path);
+      // the panel gives up after 30 s; these say which part took the time
+      out.ms = { main: t1 - t0, claim: t2 - t1, register: Date.now() - t2 };
       out.id = added ? added.id : null;
       out.name = path.basename(out.path);
       for (const v of changesCache.values()) v.at = 0;
