@@ -3223,7 +3223,18 @@ async function snapshot(at, doFetch, target) {
   };
 }
 
-const server = http.createServer(async (req, res) => {
+// One route that throws outside its own try must cost that request a 500, not the whole server:
+// the supervisor only restarts gg on the next edit, so a crash here left every panel action
+// refused (ECONNREFUSED) until someone touched this file.
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((e) => {
+    console.error("gg: " + req.method + " " + req.url + " failed: " + (e && e.stack ? e.stack : e));
+    if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
+    if (!res.writableEnded) res.end(JSON.stringify({ error: String((e && e.message) || e) }));
+  });
+});
+
+async function handleRequest(req, res) {
   const url = new URL(req.url, "http://127.0.0.1");
 
   const guarded = () => req.method === "POST" && req.headers["x-git-graph"] === "1";
@@ -3574,7 +3585,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/api/log") {
-    const repo = repoAt(url.searchParams.get("repo"));
+    let repo;
+    try {
+      repo = repoAt(url.searchParams.get("repo"));
+    } catch (e) {
+      // a tab still holding a repo id from before a restart; answer it, don't let it stop gg
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String(e.message || e), repos: liveRepos() }));
+      return;
+    }
     watchRepo(repo).catch(() => {});
     try {
       const data = await snapshot(repo.path, url.searchParams.get("fetch") === "1", url.searchParams.get("target"));
@@ -3608,7 +3627,7 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(404, { "content-type": "text/plain" });
   res.end("not found");
-});
+}
 
 server.on("error", (e) => {
   if (e.code === "EADDRINUSE") {
