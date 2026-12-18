@@ -1774,7 +1774,19 @@ function gitMessage(e) {
   return msg;
 }
 
+/** claims gg is working on now, by repo and target: a repeated request joins the running one */
+const claimsInFlight = new Map();
+
 async function registerWorktree(dest) {
+  // A tree gg already lists only changed branch: read that one tree instead of listing every repo's
+  // worktrees again (about 7 s with 60 trees, a quarter of the panel's 30 s).
+  const known = repos.find((r) => r.worktree && norm(r.path) === norm(dest));
+  if (known) {
+    const branch = (await git(["branch", "--show-current"], dest).catch(() => "")).trim() || null;
+    wtMeta.set(norm(dest), { ...(wtMeta.get(norm(dest)) || {}), branch, detached: !branch });
+    repos = repos.map((r) => (r === known ? { ...r, branch, detached: !branch } : r));
+    return repos.find((r) => norm(r.path) === norm(dest)) || null;
+  }
   discover(launchRoot);
   await expandWorktrees();
   return repos.find((r) => norm(r.path) === norm(dest)) || null;
@@ -3412,18 +3424,30 @@ async function handleRequest(req, res) {
       const repo = repoAt(url.searchParams.get("repo"));
       const target = String(url.searchParams.get("target") || "");
       if (!/^#?\d+$/.test(target) && !/^[\w.\-\/]+$/.test(target)) throw new Error("give a branch or PR number");
-      const t0 = Date.now();
-      const main = await mainWorktreeOf(repo);
-      const t1 = Date.now();
-      const out = await claimTree({ repo: main, target, by: "gg page", noInstall: true });
-      const t2 = Date.now();
-      const added = out.busy ? repos.find((r) => norm(r.path) === norm(out.path)) || null : await registerWorktree(out.path);
-      // the panel gives up after 30 s; these say which part took the time
-      out.ms = { main: t1 - t0, claim: t2 - t1, register: Date.now() - t2 };
-      out.id = added ? added.id : null;
-      out.name = path.basename(out.path);
-      for (const v of changesCache.values()) v.at = 0;
-      console.log("claim: " + target + " -> " + out.path);
+      // The panel gives up at 30 s and asks once more while this claim still runs. A second claim of
+      // the same target would switch the same tree at the same time and lose to its git lock, so it
+      // waits for the first and gets the same answer.
+      const key = repo.path + "|" + target;
+      let running = claimsInFlight.get(key);
+      if (!running) {
+        running = (async () => {
+          const t0 = Date.now();
+          const main = await mainWorktreeOf(repo);
+          const t1 = Date.now();
+          const out = await claimTree({ repo: main, target, by: "gg page", noInstall: true });
+          const t2 = Date.now();
+          const added = out.busy ? repos.find((r) => norm(r.path) === norm(out.path)) || null : await registerWorktree(out.path);
+          // the panel gives up after 30 s; these say which part took the time
+          out.ms = { main: t1 - t0, claim: t2 - t1, register: Date.now() - t2 };
+          out.id = added ? added.id : null;
+          out.name = path.basename(out.path);
+          for (const v of changesCache.values()) v.at = 0;
+          console.log("claim: " + target + " -> " + out.path + " in " + (Date.now() - t0) + " ms");
+          return out;
+        })().finally(() => claimsInFlight.delete(key));
+        claimsInFlight.set(key, running);
+      }
+      const out = await running;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(out));
     } catch (e) {
